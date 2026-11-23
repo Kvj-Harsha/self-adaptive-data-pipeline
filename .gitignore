@@ -1,0 +1,30 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# data / runtime artifacts
+data/
+*.log
+knowledge_base.db
+knowledge_base.jsonl
+*.parquet
+
+# docker volumes mounted locally (if any)
+.docker-data/
+
+# editor/OS
+.DS_Store
+.vscode/
+.idea/
+
+# env / secrets
+.env
+*.key
+
+# local-only: tooling config, planning docs, write-ups, reference papers
+.claude/
+PLAN.md
+report/
+*.pdf
