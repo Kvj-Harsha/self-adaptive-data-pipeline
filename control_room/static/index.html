@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline Control Room</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121821; --panel-2: #17202b; --line: #232e3b;
+    --ink: #e6edf3; --muted: #8b98a8; --faint: #5b6878;
+    --ok: #3fb68b; --warn: #e3a33b; --bad: #ef5b5b; --info: #4c9aff;
+    --fast: #3fb68b; --reasoner: #a78bfa; --meta: #e3a33b; --operator: #8b98a8; --exec: #4c9aff;
+    --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.45 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .wrap { max-width: 1500px; margin: 0 auto; padding: 16px 20px 28px; }
+
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  .brand h1 { font-size: 19px; margin: 0; letter-spacing: .2px; }
+  .brand p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+
+  .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .ctl { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .ctl h3 { margin: 0 0 8px; font-size: 11px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--muted); font-weight: 600;
+    display: flex; justify-content: space-between; }
+  .ctl h3 span { text-transform: none; letter-spacing: 0; font-family: var(--mono); color: var(--faint); }
+  .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn { padding: 6px 12px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); font-size: 13px; }
+  .btn:hover { border-color: #3a4a5c; }
+  .btn.active { background: #1d3a5f; border-color: var(--info); }
+  .btn.mode-off.active { background: #3a2020; border-color: var(--bad); }
+  .btn.mode-reactive.active { background: #183a2e; border-color: var(--ok); }
+  .btn.mode-full.active { background: #2b2350; border-color: var(--reasoner); }
+  .btn.danger { border-color: #5a2a2a; }
+  .btn.danger:hover { background: #3a2020; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+  .seg .btn { border: 0; border-radius: 0; border-right: 1px solid var(--line); }
+  .seg .btn:last-child { border-right: 0; }
+  .toggle { display: inline-flex; align-items: center; gap: 8px; margin-left: 10px; font-size: 13px; color: var(--muted); }
+  .toggle input { accent-color: var(--meta); width: 16px; height: 16px; }
+
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .kpi .label { font-size: 11px; letter-spacing: 1.1px; text-transform: uppercase; color: var(--muted); }
+  .kpi .value { font: 600 28px/1.15 var(--mono); margin-top: 4px; }
+  .kpi .sub { font-size: 12px; color: var(--faint); margin-top: 2px; font-family: var(--mono); }
+  .kpi.alert { border-color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad), 0 0 24px rgba(239,91,91,.15); }
+  .kpi.alert .value { color: var(--bad); }
+
+  .grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .panel h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; display: flex; align-items: baseline; gap: 10px; }
+  .panel h2 small { color: var(--faint); font-weight: 400; font-size: 12px; }
+  .chart { position: relative; height: 230px; }
+  .chart.short { height: 170px; }
+  .left { display: flex; flex-direction: column; gap: 14px; }
+
+  .cluster { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .tile { border-radius: 10px; padding: 10px 12px; border: 1px solid var(--line); background: var(--panel-2); min-height: 74px; }
+  .tile .n { font: 600 13px var(--mono); }
+  .tile .s { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .tile.alive { border-color: rgba(63,182,139,.6); background: linear-gradient(180deg, rgba(63,182,139,.12), transparent); }
+  .tile.joining { border-color: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
+  .tile.down { border-color: rgba(239,91,91,.7); background: linear-gradient(180deg, rgba(239,91,91,.12), transparent); }
+  .tile.empty { border-style: dashed; color: var(--faint); background: transparent; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 3px rgba(227,163,59,.25); } }
+  .cluster-meta { margin-top: 10px; font-size: 12px; color: var(--faint); font-family: var(--mono); }
+
+  .feed { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 290px); min-height: 520px; overflow-y: auto; padding-right: 4px; }
+  .card { border: 1px solid var(--line); border-left: 3px solid var(--faint); border-radius: 9px; padding: 9px 11px; background: var(--panel-2);
+    animation: slide .35s ease-out; }
+  @keyframes slide { from { opacity: 0; transform: translateY(-6px); } }
+  .card.fast_controller { border-left-color: var(--fast); }
+  .card.reasoner { border-left-color: var(--reasoner); }
+  .card.meta_learner { border-left-color: var(--meta); }
+  .card.operator { border-left-color: var(--operator); }
+  .card.execution, .card.system { border-left-color: var(--exec); }
+  .card.rejected { background: rgba(239,91,91,.08); border-color: rgba(239,91,91,.45); border-left-color: var(--bad); }
+  .card.compact { padding: 6px 11px; }
+  .card .top { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .badge { font-size: 10.5px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase; padding: 2px 7px; border-radius: 5px;
+    background: #233040; color: var(--muted); }
+  .badge.fast_controller { background: rgba(63,182,139,.16); color: var(--fast); }
+  .badge.reasoner { background: rgba(167,139,250,.16); color: var(--reasoner); }
+  .badge.meta_learner { background: rgba(227,163,59,.16); color: var(--meta); }
+  .badge.execution, .badge.system { background: rgba(76,154,255,.14); color: var(--exec); }
+  .kind { font-size: 11px; font-weight: 600; color: var(--muted); }
+  .kind.rejected, .kind.error { color: var(--bad); }
+  .kind.action, .kind.executed, .kind.config { color: var(--ok); }
+  .time { margin-left: auto; color: var(--faint); font-family: var(--mono); font-size: 11px; }
+  .what { font-weight: 600; margin-top: 4px; }
+  .why { color: #c7d1dc; margin-top: 3px; font-size: 13px; }
+  .reasoner .why { font-style: italic; }
+  .verdict { margin-top: 5px; font-size: 12px; font-family: var(--mono); color: var(--muted); }
+  .verdict.ok::before { content: "✓ verifier: "; color: var(--ok); }
+  .verdict.no::before { content: "✗ verifier: "; color: var(--bad); }
+  .llm { margin-top: 4px; font-size: 11px; color: var(--faint); font-family: var(--mono); }
+  .empty-feed { color: var(--faint); font-size: 13px; padding: 20px 4px; }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #3a2020; border: 1px solid var(--bad);
+    padding: 8px 14px; border-radius: 8px; font-size: 13px; display: none; }
+
+  @media (max-width: 1100px) {
+    .grid, .controls { grid-template-columns: 1fr; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .feed { max-height: 600px; min-height: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Pipeline Control Room</h1>
+      <p>Kafka → Spark Structured Streaming → Redis + HDFS, kept healthy by a 3-layer agent system</p>
+    </div>
+    <div class="pills" id="pills"></div>
+  </header>
+
+  <section class="controls">
+    <div class="ctl">
+      <h3>Load scenario <span id="scenario-info">–</span></h3>
+      <div class="btns" id="scenarios">
+        <button class="btn" data-s="steady">Steady</button>
+        <button class="btn" data-s="burst">Burst (90s)</button>
+        <button class="btn" data-s="spike">Spike (20s)</button>
+        <button class="btn" data-s="ramp">Ramp</button>
+      </div>
+    </div>
+    <div class="ctl">
+      <h3>Agents <span id="agent-info">–</span></h3>
+      <div class="btns">
+        <div class="seg" id="modes">
+          <button class="btn mode-off" data-m="off">Off</button>
+          <button class="btn mode-reactive" data-m="reactive">Reactive</button>
+          <button class="btn mode-full" data-m="full">Full (LLM)</button>
+        </div>
+        <label class="toggle"><input type="checkbox" id="meta"> Meta-Learner</label>
+      </div>
+    </div>
+    <div class="ctl">
+      <h3>Inject a fault</h3>
+      <div class="btns">
+        <button class="btn danger" id="kill">Kill a worker</button>
+        <button class="btn danger" data-u="over_provision">Unsafe: 10 workers</button>
+        <button class="btn danger" data-u="scale_down_under_load">Unsafe: scale down</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="kpis">
+    <div class="kpi" id="k-lag"><div class="label">Kafka lag</div><div class="value" id="v-lag">–</div><div class="sub" id="s-lag">events behind</div></div>
+    <div class="kpi"><div class="label">Ingest</div><div class="value" id="v-in">–</div><div class="sub" id="s-in">events/s</div></div>
+    <div class="kpi"><div class="label">Processing</div><div class="value" id="v-proc">–</div><div class="sub" id="s-proc">events/s · batch –</div></div>
+    <div class="kpi"><div class="label">Spark workers</div><div class="value" id="v-workers">–</div><div class="sub" id="s-workers">–</div></div>
+    <div class="kpi"><div class="label">LLM spend</div><div class="value" id="v-llm">–</div><div class="sub" id="s-llm">–</div></div>
+  </section>
+
+  <section class="grid">
+    <div class="left">
+      <div class="panel">
+        <h2>Kafka lag <small>events waiting to be processed · red line = SLA · markers = agent actions</small></h2>
+        <div class="chart"><canvas id="lagChart"></canvas></div>
+      </div>
+      <div class="panel">
+        <h2>Throughput <small>events/s arriving vs processed</small></h2>
+        <div class="chart short"><canvas id="rateChart"></canvas></div>
+      </div>
+      <div class="panel">
+        <h2>Spark cluster <small>each tile is a real spark-worker container (2 cores)</small></h2>
+        <div class="cluster" id="cluster"></div>
+        <div class="cluster-meta" id="cluster-meta"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Agent activity <small>proposals, Verifier verdicts, executions</small></h2>
+      <div class="feed" id="feed"><div class="empty-feed">Waiting for agent activity…</div></div>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const WINDOW_S = 300;
+const SCENARIO_SECONDS = { burst: 90, spike: 20 };
+const LAYER_NAMES = { fast_controller: "Fast Controller", reasoner: "Reasoner · LLM", meta_learner: "Meta-Learner",
+  operator: "Operator", execution: "Execution", system: "System" };
+const LAYER_COLORS = { fast_controller: "#3fb68b", reasoner: "#a78bfa", meta_learner: "#e3a33b", operator: "#8b98a8" };
+let SLA = 5000, MAX_WORKERS = 3;
+const metrics = [];
+const markers = [];
+let lastStatus = null;
+
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n == null || isNaN(n) ? "–" : Math.round(n).toLocaleString();
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// --- charts --------------------------------------------------------------
+Chart.defaults.color = "#8b98a8";
+Chart.defaults.borderColor = "#1e2833";
+Chart.defaults.font.family = "Inter, system-ui, sans-serif";
+
+const markerPlugin = {
+  id: "markers",
+  afterDatasetsDraw(chart) {
+    if (!chart.options.plugins.markers?.enabled) return;
+    const { ctx, chartArea: a, scales: { x } } = chart;
+    ctx.save();
+    for (const m of markers) {
+      const px = x.getPixelForValue(m.ts);
+      if (px < a.left || px > a.right) continue;
+      ctx.strokeStyle = m.color; ctx.globalAlpha = m.rejected ? 0.5 : 0.85;
+      ctx.setLineDash(m.rejected ? [3, 3] : []);
+      ctx.beginPath(); ctx.moveTo(px, a.top); ctx.lineTo(px, a.bottom); ctx.stroke();
+      ctx.fillStyle = m.color; ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.moveTo(px - 5, a.top); ctx.lineTo(px + 5, a.top); ctx.lineTo(px, a.top + 7); ctx.fill();
+    }
+    ctx.restore();
+  },
+};
+
+function timeAxis() {
+  return { type: "linear", ticks: { callback: (v) => clock(v), maxTicksLimit: 7 }, grid: { display: false } };
+}
+
+const lagChart = new Chart($("lagChart"), {
+  type: "line",
+  data: { datasets: [
+    { label: "Kafka lag", data: [], borderColor: "#4c9aff", backgroundColor: "rgba(76,154,255,.12)", fill: true, tension: .25, pointRadius: 0, borderWidth: 2 },
+    { label: "SLA", data: [], borderColor: "#ef5b5b", borderDash: [6, 4], pointRadius: 0, borderWidth: 1.5 },
+  ]},
+  options: { animation: false, maintainAspectRatio: false, parsing: false,
+    scales: { x: timeAxis(), y: { beginAtZero: true, ticks: { callback: (v) => v >= 1000 ? (v / 1000) + "k" : v } } },
+    plugins: { legend: { display: false }, markers: { enabled: true },
+      tooltip: { mode: "index", intersect: false, callbacks: { title: (i) => clock(i[0].parsed.x) } } },
+    interaction: { mode: "index", intersect: false } },
+  plugins: [markerPlugin],
+});
+
+const rateChart = new Chart($("rateChart"), {
+  type: "line",
+  data: { datasets: [
+    { label: "arriving", data: [], borderColor: "#e3a33b", pointRadius: 0, borderWidth: 2, tension: .25 },
+    { label: "processed", data: [], borderColor: "#3fb68b", pointRadius: 0, borderWidth: 2, tension: .25 },
+  ]},
+  options: { animation: false, maintainAspectRatio: false, parsing: false,
+    scales: { x: timeAxis(), y: { beginAtZero: true } },
+    plugins: { legend: { position: "top", align: "end", labels: { boxWidth: 10, boxHeight: 2 } },
+      tooltip: { mode: "index", intersect: false, callbacks: { title: (i) => clock(i[0].parsed.x) } } },
+    interaction: { mode: "index", intersect: false } },
+});
+
+function redrawCharts() {
+  const now = metrics.length ? metrics[metrics.length - 1].ts : Date.now() / 1000;
+  const min = now - WINDOW_S;
+  const pts = metrics.filter((m) => m.ts >= min);
+  lagChart.data.datasets[0].data = pts.map((m) => ({ x: m.ts, y: m.kafka_lag }));
+  lagChart.data.datasets[1].data = [{ x: min, y: SLA }, { x: now, y: SLA }];
+  rateChart.data.datasets[0].data = pts.map((m) => ({ x: m.ts, y: m.producer_rate || m.kafka_throughput }));
+  rateChart.data.datasets[1].data = pts.map((m) => ({ x: m.ts, y: m.spark_processed_rate }));
+  for (const c of [lagChart, rateChart]) { c.options.scales.x.min = min; c.options.scales.x.max = now; c.update("none"); }
+}
+
+// --- KPIs ----------------------------------------------------------------
+function renderMetrics(m) {
+  const over = m.kafka_lag > SLA;
+  $("v-lag").textContent = fmt(m.kafka_lag);
+  $("k-lag").classList.toggle("alert", over);
+  $("s-lag").textContent = over ? `over SLA (${fmt(SLA)})` : `SLA ${fmt(SLA)}`;
+  $("v-in").textContent = fmt(m.producer_rate || m.kafka_throughput);
+  $("s-in").textContent = m.producer_throttle < 1 ? `events/s · throttled to ${Math.round(m.producer_throttle * 100)}%` : "events/s · full rate";
+  $("v-proc").textContent = fmt(m.spark_processed_rate);
+  $("s-proc").textContent = `events/s · batch ${(m.spark_batch_time_ms / 1000).toFixed(1)}s`;
+}
+
+// --- status: pills, controls, cluster -------------------------------------
+function renderStatus(s) {
+  lastStatus = s;
+  SLA = s.sla_lag || SLA;
+  if (s.agents?.config) MAX_WORKERS = s.agents.config.max_executors;
+
+  const pills = $("pills"); pills.replaceChildren();
+  for (const [name, ok] of Object.entries(s.health)) {
+    const p = el("span", "pill"); p.append(el("span", "dot " + (ok ? "ok" : "bad")), name[0].toUpperCase() + name.slice(1));
+    pills.append(p);
+  }
+  if (s.agents?.llm_model) { const p = el("span", "pill"); p.append(el("span", "dot ok"), s.agents.llm_model); pills.append(p); }
+
+  const prod = s.producer;
+  document.querySelectorAll("#scenarios .btn").forEach((b) => b.classList.toggle("active", prod && b.dataset.s === prod.scenario));
+  const limit = SCENARIO_SECONDS[prod?.scenario];
+  const phase = prod && limit && prod.elapsed_s > limit ? "settled" : prod ? `${Math.round(prod.elapsed_s)}s` : "";
+  $("scenario-info").textContent = prod ? `${prod.scenario} · ${phase} · target ${fmt(prod.target_rate)}/s` : "producer offline";
+
+  const mode = s.agents?.mode;
+  document.querySelectorAll("#modes .btn").forEach((b) => b.classList.toggle("active", b.dataset.m === mode));
+  $("meta").checked = !!s.agents?.meta;
+  const cfg = s.agents?.config;
+  $("agent-info").textContent = cfg ? `lag_critical ${fmt(cfg.lag_critical)} · cooldown ${cfg.cooldown_s}s` : "kernel offline";
+
+  const w = s.workers;
+  $("v-workers").textContent = `${w.alive} / ${MAX_WORKERS}`;
+  $("s-workers").textContent = w.joining ? `${w.joining} joining…` : `${w.app_cores} cores in use`;
+  $("v-llm").textContent = "$" + s.llm.spent_usd.toFixed(4);
+  $("s-llm").textContent = `${s.llm.calls} calls · budget $${s.llm.budget_usd}`;
+
+  const cluster = $("cluster"); cluster.replaceChildren();
+  let joiningLeft = w.joining;
+  const running = w.containers.filter((c) => c.state === "running").length;
+  let aliveLeft = w.alive;
+  for (const c of w.containers) {
+    let cls = "down", label = c.state === "exited" ? "down (killed)" : c.state;
+    if (c.state === "running") {
+      if (aliveLeft > 0) { cls = "alive"; label = "processing"; aliveLeft--; }
+      else if (joiningLeft > 0) { cls = "joining"; label = "joining cluster…"; joiningLeft--; }
+    }
+    const t = el("div", "tile " + cls); t.append(el("div", "n", c.name), el("div", "s", label)); cluster.append(t);
+  }
+  for (let i = w.containers.length; i < MAX_WORKERS; i++) {
+    const t = el("div", "tile empty"); t.append(el("div", "n", "free slot"), el("div", "s", "scale up to use")); cluster.append(t);
+  }
+  $("cluster-meta").textContent = `${running} container(s) running · ${w.alive} registered with Spark master · max ${MAX_WORKERS}`;
+}
+
+// --- agent feed ----------------------------------------------------------
+function describe(e) {
+  if (e.action === "scale_spark_executors") return `Scale Spark workers → ${e.value}`;
+  if (e.action === "throttle_producer") return e.value >= 1 ? "Restore producer to full rate" : `Throttle producer → ${Math.round(e.value * 100)}%`;
+  return e.action || "";
+}
+
+function renderEvent(e, prepend = true) {
+  const feed = $("feed");
+  feed.querySelector(".empty-feed")?.remove();
+  const compact = e.kind === "executed" || e.layer === "system" || (e.layer === "operator" && e.kind !== "rejected" && e.kind !== "dry_run");
+  const card = el("div", `card ${e.layer} ${e.kind === "rejected" ? "rejected" : ""} ${compact ? "compact" : ""}`);
+  const top = el("div", "top");
+  top.append(el("span", "badge " + e.layer, LAYER_NAMES[e.layer] || e.layer), el("span", "kind " + e.kind, e.kind.replace("_", " ")), el("span", "time", clock(e.ts)));
+  card.append(top);
+
+  if (e.kind === "config") {
+    const changes = Object.entries(e.changes || {}).map(([k, [a, b]]) => `${k}: ${a} → ${b}`).join(", ");
+    card.append(el("div", "what", "Retuned thresholds: " + changes));
+    if (e.reason) card.append(el("div", "why", e.reason));
+  } else if (e.action) {
+    card.append(el("div", "what", (e.kind === "hold" ? "Hold: " : "") + describe(e)));
+    if (e.reason && e.layer !== "execution") card.append(el("div", "why", e.layer === "reasoner" ? `“${e.reason}”` : e.reason));
+    if (e.detail && e.layer === "execution") card.append(el("div", "why", e.detail));
+    if (e.verdict) card.append(el("div", "verdict " + (e.verdict === "accepted" ? "ok" : "no"), e.verdict_reason));
+  } else {
+    card.append(el("div", e.kind === "error" ? "why" : "what", e.detail || e.reason || ""));
+  }
+  if (e.llm && e.llm.latency_ms) {
+    card.append(el("div", "llm", `${e.llm.model} · ${(e.llm.latency_ms / 1000).toFixed(1)}s · ${e.llm.prompt_tokens + e.llm.completion_tokens} tok · $${(e.llm.cost_usd || 0).toFixed(5)}`));
+  }
+  if (prepend) feed.prepend(card); else feed.append(card);
+  while (feed.children.length > 120) feed.lastChild.remove();
+
+  if ((e.kind === "action" || e.kind === "rejected") && LAYER_COLORS[e.layer]) {
+    markers.push({ ts: e.ts, color: e.kind === "rejected" ? "#ef5b5b" : LAYER_COLORS[e.layer], rejected: e.kind === "rejected" });
+    if (markers.length > 200) markers.shift();
+  }
+}
+
+// --- controls ------------------------------------------------------------
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; setTimeout(() => (t.style.display = "none"), 3500); }
+
+async function post(url, body) {
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    if (!r.ok) toast((await r.json()).detail || `request failed (${r.status})`);
+  } catch (err) { toast("Control Room server unreachable"); }
+}
+
+document.querySelectorAll("#scenarios .btn").forEach((b) => b.onclick = () => post("/api/scenario", { name: b.dataset.s }));
+document.querySelectorAll("#modes .btn").forEach((b) => b.onclick = () => post("/api/mode", { mode: b.dataset.m }));
+$("meta").onchange = (ev) => post("/api/mode", { meta: ev.target.checked });
+$("kill").onclick = () => post("/api/fault/kill-worker");
+document.querySelectorAll("[data-u]").forEach((b) => b.onclick = () => post("/api/fault/unsafe-action", { kind: b.dataset.u }));
+
+// --- boot ----------------------------------------------------------------
+async function boot() {
+  const s = await (await fetch("/api/state")).json();
+  metrics.push(...s.history);
+  renderStatus(s.status);
+  if (metrics.length) renderMetrics(metrics[metrics.length - 1]);
+  for (const e of s.events) renderEvent(e);
+  redrawCharts();
+
+  const es = new EventSource("/api/stream");
+  es.addEventListener("metrics", (ev) => {
+    const m = JSON.parse(ev.data);
+    metrics.push(m);
+    while (metrics.length && metrics[0].ts < m.ts - WINDOW_S - 30) metrics.shift();
+    renderMetrics(m); redrawCharts();
+  });
+  es.addEventListener("agent", (ev) => { renderEvent(JSON.parse(ev.data)); redrawCharts(); });
+  es.addEventListener("status", (ev) => renderStatus(JSON.parse(ev.data)));
+}
+boot();
+</script>
+</body>
+</html>

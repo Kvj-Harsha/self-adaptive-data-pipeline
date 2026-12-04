@@ -1,15 +1,12 @@
 """
-Shared data contracts for the self-adaptive pipeline (see PLAN.md).
-
-These four shapes are the interfaces between the three people's modules.
-Changing a field here after Day 1 needs a heads-up to both other people
-before merging (see PLAN.md > Team workflow > Git branching & review).
+Shared data contracts between the metrics exporter, the agents, the
+experiment runner and the Control Room.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Literal, Optional
 
 ActionType = Literal[
@@ -18,13 +15,22 @@ ActionType = Literal[
     "adjust_trigger_interval",
     "rebalance_kafka_partitions",
 ]
-ProposedBy = Literal["fast_controller", "reasoner"]
+ProposedBy = Literal["fast_controller", "reasoner", "operator"]
+
+# Kafka lag above this is an SLA violation (scored by experiments/utility.py,
+# drawn as the red line in the Control Room). A healthy pipeline still shows
+# up to ~trigger_interval x ingest_rate of lag (about 2.4k at burst rate).
+SLA_LAG_THRESHOLD = 5_000
+
+
+def _from_dict(cls, d: dict):
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in d.items() if k in names})
 
 
 @dataclass
 class MetricSnapshot:
-    """Unified telemetry snapshot. Produced by the Metrics Exporter
-    (Person A), consumed by the Metric Collector (Person B)."""
+    """Unified telemetry snapshot published by metrics-exporter/exporter.py."""
 
     ts: float
     kafka_lag: int
@@ -35,20 +41,21 @@ class MetricSnapshot:
     redis_latency_ms: float
     redis_mem_mb: float
     hdfs_write_mb_s: float
+    spark_processed_rate: float = 0.0
+    producer_rate: float = 0.0
+    producer_throttle: float = 1.0
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "MetricSnapshot":
-        return cls(**{f: d[f] for f in cls.__dataclass_fields__})
+        return _from_dict(cls, d)
 
 
 @dataclass
 class ActionObject:
-    """A proposed (or executed) adaptation action. Produced by the Fast
-    Controller or the Reasoner, consumed by the Verifier -> Execution
-    Adapter."""
+    """A proposed (or executed) adaptation action."""
 
     action: ActionType
     value: float
@@ -60,13 +67,17 @@ class ActionObject:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ActionObject":
-        return cls(**{f: d[f] for f in cls.__dataclass_fields__})
+        return cls(
+            action=d["action"],
+            value=float(d["value"]),
+            reason=str(d.get("reason", "")),
+            proposed_by=d.get("proposed_by", "reasoner"),
+        )
 
 
 @dataclass
 class ExperienceTuple:
-    """One adaptation cycle's record. Written by the Kernel, read by the
-    Reasoner (for context) and the Meta-Learner (for reflection)."""
+    """One adaptation cycle's record, read back by the Reasoner and Meta-Learner."""
 
     ts: float
     context: MetricSnapshot
@@ -93,15 +104,14 @@ class ExperienceTuple:
 
 @dataclass
 class AdaptationConfig:
-    """Thresholds read by the Kernel/Fast Controller, written by the
-    Meta-Learner. Hot-reloaded on every Kernel poll -- no service restart
-    needed when this changes."""
+    """Thresholds used by the Fast Controller and Verifier, tuned at runtime
+    by the Meta-Learner and hot-reloaded by the Kernel on every tick."""
 
-    lag_critical: int = 10_000
-    batch_time_critical_ms: float = 4_000.0
-    max_executors: int = 4
+    lag_critical: int = 5_000
+    batch_time_critical_ms: float = 9_000.0
+    max_executors: int = 3
     min_executors: int = 1
-    cooldown_s: int = 60
+    cooldown_s: int = 20
     updated_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:
@@ -109,7 +119,7 @@ class AdaptationConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "AdaptationConfig":
-        return cls(**{f: d[f] for f in cls.__dataclass_fields__ if f in d})
+        return _from_dict(cls, d)
 
 
 DEFAULT_CONFIG = AdaptationConfig()

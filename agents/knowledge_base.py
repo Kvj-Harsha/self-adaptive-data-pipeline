@@ -1,10 +1,7 @@
 """
-Knowledge Base (Person B, PLAN.md Day 9).
-
-JSONL-backed store of ExperienceTuples. Kernel writes to it every
-adaptation cycle; Reasoner and Meta-Learner read recent entries as
-context. Deliberately simple (append-only file) -- no need for SQLite at
-this scale, but swap in sqlite3 here if JSONL ever becomes a bottleneck.
+Knowledge Base: append-only JSONL store of executed decisions and the
+metrics they were made under. The Reasoner reads recent entries as
+context; the Meta-Learner reflects on them to retune thresholds.
 """
 
 from __future__ import annotations

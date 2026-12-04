@@ -1,17 +1,3 @@
-version: "3.8"
-
-# Gate 0 (see PLAN.md): `docker compose up` must bring up all 6 services
-# below with no restart loops before anyone starts building on top of them.
-#
-#   docker compose up -d
-#   docker compose ps
-#
-# Smoke tests (also in PLAN.md Gate 0):
-#   kafka-console-producer / kafka-console-consumer round-trip a test message
-#   redis-cli -h localhost ping                      -> PONG
-#   docker exec namenode hdfs dfs -ls /               -> succeeds
-#   http://localhost:8080                             -> Spark master UI, >=1 worker
-
 services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.1
@@ -25,6 +11,9 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.6.1
     container_name: kafka
+    # A stale broker registration in ZooKeeper makes the first start fail
+    # after an unclean stop; it expires within seconds, so just retry.
+    restart: on-failure
     depends_on:
       - zookeeper
     ports:
@@ -37,6 +26,23 @@ services:
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  # One partition per potential Spark core: with the auto-created
+  # single-partition topic, adding workers can't add parallelism.
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka-init
+    depends_on:
+      - kafka
+    entrypoint: ["bash", "-c"]
+    command:
+      - >
+        cub kafka-ready -b kafka:29092 1 90 &&
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+        --topic events --partitions 6 --replication-factor 1 &&
+        (kafka-topics --bootstrap-server kafka:29092 --alter --topic events --partitions 6 2>/dev/null || true) &&
+        kafka-topics --bootstrap-server kafka:29092 --describe --topic events
+    restart: "no"
 
   redis:
     image: redis:7-alpine
@@ -52,7 +58,7 @@ services:
       CLUSTER_NAME: bda-cluster
       CORE_CONF_fs_defaultFS: hdfs://namenode:8020
     ports:
-      - "9870:9870" # NameNode web UI
+      - "9870:9870"
       - "8020:8020"
     volumes:
       - hadoop_namenode:/hadoop/dfs/name
@@ -66,7 +72,7 @@ services:
       CORE_CONF_fs_defaultFS: hdfs://namenode:8020
       SERVICE_PRECONDITION: "namenode:9870"
     ports:
-      - "9864:9864" # DataNode web UI
+      - "9864:9864"
     volumes:
       - hadoop_datanode:/hadoop/dfs/data
 
@@ -76,9 +82,9 @@ services:
     container_name: spark-master
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
     ports:
-      - "8080:8080" # Spark master UI
+      - "8080:8080"
       - "7077:7077"
-      - "4040:4040" # Spark application UI (driver)
+      - "4040:4040"
     volumes:
       - ./spark-job:/opt/spark/work-dir/spark-job
 
@@ -89,8 +95,8 @@ services:
       - "org.apache.spark.deploy.worker.Worker"
       - "spark://spark-master:7077"
     environment:
-      SPARK_WORKER_MEMORY: 2G
-      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1G}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
     depends_on:
       - spark-master
     volumes:

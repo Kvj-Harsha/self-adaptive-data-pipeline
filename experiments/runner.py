@@ -1,24 +1,18 @@
 """
-4-way experiment runner (Person A/B orchestration, Person C's utility
-calc plugs in here).
+Experiment runner: replays the same scripted load against each agent
+configuration and scores it with experiments/utility.py.
 
-Replays an identical scripted load pattern against each of the 4
-configurations from PLAN.md and reports a utility score for each:
+    none       no adaptation (agents observe only)
+    reactive   Fast Controller only
+    full       Fast Controller + LLM Reasoner + Verifier
+    full_meta  full + Meta-Learner
 
-  1. none        - no adaptation at all: Load Generator + Spark job only,
-                   no Kernel running.
-  2. reactive    - Kernel, Fast Controller only (no Reasoner).
-  3. full        - Kernel with Reasoner + Verifier.
-  4. full_meta   - full system + Meta-Learner reflecting periodically.
+Requires the infrastructure and Spark job (python demo.py up --infra-only);
+the runner starts its own producer, exporter and kernel. Between runs it
+scales back to one worker and waits for the backlog to drain, so every
+configuration starts from the same state.
 
-Each run gets its own Knowledge Base and metrics-history file under
-data/experiments/<config>/ so scores don't leak between configurations.
-Requires: docker compose stack up (Gate 0), Spark streaming job already
-submitted and running against it (see spark-job/streaming_job.py).
-
-Usage:
-    python -m experiments.runner --config reactive --pattern burst --duration-s 120
-    python -m experiments.runner --config all --duration-s 120
+    python -m experiments.runner --config all --duration-s 180
 """
 
 from __future__ import annotations
@@ -29,141 +23,130 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import redis
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from agents import events  # noqa: E402
 from agents.contracts import AdaptationConfig, ExperienceTuple, MetricSnapshot  # noqa: E402
-from agents.knowledge_base import KnowledgeBase  # noqa: E402
-from experiments.utility import total_utility  # noqa: E402
+from experiments.utility import avg_cost, oscillation_rate, sla_violation_rate, total_utility  # noqa: E402
 
-CONFIGURATIONS = ["none", "reactive", "full", "full_meta"]
-REPO_ROOT = Path(__file__).resolve().parent.parent
-LOAD_GEN_CONTROL_PORT = 5001
-BASELINE_CONFIG = AdaptationConfig(
-    lag_critical=300, batch_time_critical_ms=1000.0, max_executors=3, min_executors=1, cooldown_s=15
-)
-
-
-def _run_dir(name: str) -> Path:
-    d = REPO_ROOT / "data" / "experiments" / name
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+CONFIGURATIONS = {
+    "none": ("off", False),
+    "reactive": ("reactive", False),
+    "full": ("full", False),
+    "full_meta": ("full", True),
+}
+OUT = ROOT / "data" / "experiments"
+BASELINE = AdaptationConfig()
 
 
-def _reset_shared_state() -> None:
-    """Shared files the Kernel/exporter read/write regardless of which
-    configuration is running -- must be reset between runs so one
-    configuration's history doesn't leak into the next."""
-    (REPO_ROOT / "data" / "knowledge_base.jsonl").write_text("")
-    (REPO_ROOT / "data" / "adaptation_config.json").write_text(json.dumps(BASELINE_CONFIG.to_dict()))
-    subprocess.run(
-        ["docker", "compose", "up", "-d", "--scale", "spark-worker=1", "spark-worker"],
-        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
-    )
+def _spawn(cmd: List[str], log: Path, cwd: Path = ROOT) -> subprocess.Popen:
+    return subprocess.Popen(cmd, cwd=cwd, stdout=log.open("w"), stderr=subprocess.STDOUT)
 
 
-def _spawn(cmd: List[str], log_path: Path) -> subprocess.Popen:
-    log_file = log_path.open("w")
-    return subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=log_file, stderr=subprocess.STDOUT)
+def _stop(procs: List[subprocess.Popen]) -> None:
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
 
 
-def run_configuration(name: str, pattern: str, duration_s: float) -> dict:
-    print(f"[runner] === configuration={name} pattern={pattern} duration={duration_s}s ===")
-    run_dir = _run_dir(name)
-    _reset_shared_state()
+def _latest(r: redis.Redis) -> MetricSnapshot | None:
+    raw = r.get("bda:metrics:latest")
+    return MetricSnapshot.from_dict(json.loads(raw)) if raw else None
 
-    processes: List[subprocess.Popen] = []
+
+def _scale(n: int) -> None:
+    subprocess.run(["docker", "compose", "up", "-d", "--scale", f"spark-worker={n}", "spark-worker"],
+                   cwd=ROOT, capture_output=True, timeout=120)
+
+
+def _reset(r: redis.Redis, pattern: str) -> None:
+    """Drain any backlog with extra capacity, then return to one worker."""
+    print("[runner] draining backlog and resetting to 1 worker...", flush=True)
+    _scale(3)
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        s = _latest(r)
+        if s and s.kafka_lag < 1000 and time.time() - s.ts < 10:
+            break
+        time.sleep(3)
+    _scale(1)
+    time.sleep(15)
+    (ROOT / "data" / "knowledge_base.jsonl").write_text("")
+    (ROOT / "data" / "adaptation_config.json").write_text(json.dumps(BASELINE.to_dict()))
+
+
+def run_configuration(r: redis.Redis, name: str, pattern: str, duration_s: float) -> dict:
+    mode, meta = CONFIGURATIONS[name]
+    run_dir = OUT / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[runner] === {name} (mode={mode}, meta={meta}) pattern={pattern} {duration_s:.0f}s ===", flush=True)
+
+    r.set(events.MODE_KEY, mode)
+    r.set(events.META_KEY, "1" if meta else "0")
+    procs = [_spawn([sys.executable, "-u", "producer.py", "--pattern", pattern],
+                    run_dir / "producer.log", cwd=ROOT / "load-generator")]
+    time.sleep(2)
+    procs.append(_spawn([sys.executable, "-u", "-m", "agents.kernel", "--meta-interval-s", "60"],
+                        run_dir / "kernel.log"))
+    started = time.time()
     try:
-        processes.append(_spawn(
-            [sys.executable, "-u", "load-generator/producer.py",
-             "--pattern", pattern, "--duration-s", str(int(duration_s) + 20),
-             "--control-port", str(LOAD_GEN_CONTROL_PORT)],
-            run_dir / "producer.log",
-        ))
-        # give the producer's Flask control server a moment before the
-        # exporter/kernel start depending on the rest of the pipeline
-        time.sleep(2)
-
-        # "metrics-exporter" has a hyphen, so it can't be a `-m` package
-        # import target -- run it as a plain script instead (it inserts
-        # the repo root onto sys.path itself for `agents.contracts`).
-        processes.append(_spawn(
-            [sys.executable, "-u", "metrics-exporter/exporter.py",
-             "--interval-s", "5", "--history-path", str(run_dir / "metrics_history.jsonl")],
-            run_dir / "exporter.log",
-        ))
-
-        if name != "none":
-            kernel_cmd = [sys.executable, "-u", "-m", "agents.kernel"]
-            if name in ("full", "full_meta"):
-                kernel_cmd += ["--with-reasoner", "--reasoner-interval-s", "15"]
-            processes.append(_spawn(kernel_cmd, run_dir / "kernel.log"))
-
-        if name == "full_meta":
-            processes.append(_spawn(
-                [sys.executable, "-u", "-m", "agents.meta_learner", "--interval-s", "45"],
-                run_dir / "meta_learner.log",
-            ))
-
-        print(f"[runner] {len(processes)} process(es) running, waiting {duration_s}s...")
         time.sleep(duration_s)
-
     finally:
-        for p in processes:
-            p.terminate()
-        for p in processes:
-            try:
-                p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        _stop(procs)
+    ended = time.time()
 
-    # archive this run's state before the next configuration resets it
-    kb_src = REPO_ROOT / "data" / "knowledge_base.jsonl"
-    if kb_src.exists():
-        (run_dir / "knowledge_base.jsonl").write_text(kb_src.read_text())
+    history = [json.loads(x) for x in r.lrange("bda:metrics:history", 0, -1)]
+    snapshots = [MetricSnapshot.from_dict(h) for h in history if started <= h["ts"] <= ended]
+    kb = ROOT / "data" / "knowledge_base.jsonl"
+    experiences = [ExperienceTuple.from_dict(json.loads(line)) for line in kb.read_text().splitlines() if line.strip()]
+    (run_dir / "metrics_history.jsonl").write_text("\n".join(json.dumps(s.to_dict()) for s in snapshots))
+    (run_dir / "knowledge_base.jsonl").write_text(kb.read_text())
 
-    return _score(run_dir)
-
-
-def _score(run_dir: Path) -> dict:
-    snapshots: List[MetricSnapshot] = []
-    history_file = run_dir / "metrics_history.jsonl"
-    if history_file.exists():
-        for line in history_file.read_text().splitlines():
-            if line.strip():
-                snapshots.append(MetricSnapshot.from_dict(json.loads(line)))
-
-    experiences: List[ExperienceTuple] = []
-    kb_file = run_dir / "knowledge_base.jsonl"
-    if kb_file.exists():
-        for line in kb_file.read_text().splitlines():
-            if line.strip():
-                experiences.append(ExperienceTuple.from_dict(json.loads(line)))
-
-    utility = total_utility(snapshots, experiences, max_executors=BASELINE_CONFIG.max_executors)
     return {
-        "utility": utility,
-        "num_snapshots": len(snapshots),
-        "num_decisions": len(experiences),
+        "utility": total_utility(snapshots, experiences, BASELINE.max_executors),
+        "sla_violation": sla_violation_rate(snapshots),
+        "avg_workers": avg_cost(snapshots, BASELINE.max_executors) * BASELINE.max_executors,
+        "oscillation": oscillation_rate(experiences),
+        "peak_lag": max((s.kafka_lag for s in snapshots), default=0),
+        "decisions": len(experiences),
+        "snapshots": len(snapshots),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", choices=CONFIGURATIONS + ["all"], default="all")
-    parser.add_argument("--pattern", default="burst")
-    parser.add_argument("--duration-s", type=float, default=120.0)
+    parser.add_argument("--config", choices=list(CONFIGURATIONS) + ["all"], default="all")
+    parser.add_argument("--pattern", default="burst", help="burst = 30s steady, 60s burst, then steady")
+    parser.add_argument("--duration-s", type=float, default=180.0)
     args = parser.parse_args()
 
-    configs = CONFIGURATIONS if args.config == "all" else [args.config]
+    r = redis.Redis(host="localhost", port=6379, decode_responses=True)
+    exporter = _spawn([sys.executable, "-u", "metrics-exporter/exporter.py", "--interval-s", "2"],
+                      ROOT / "data" / "logs" / "runner-exporter.log")
     results = {}
-    for name in configs:
-        results[name] = run_configuration(name, args.pattern, args.duration_s)
+    try:
+        time.sleep(5)
+        for name in (CONFIGURATIONS if args.config == "all" else [args.config]):
+            _reset(r, args.pattern)
+            results[name] = run_configuration(r, name, args.pattern, args.duration_s)
+    finally:
+        _stop([exporter])
 
-    print("\n--- Results ---")
-    print(f"{'config':12s} {'utility':>8s} {'snapshots':>10s} {'decisions':>10s}")
-    for name, r in results.items():
-        print(f"{name:12s} {r['utility']:8.4f} {r['num_snapshots']:10d} {r['num_decisions']:10d}")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "results.json").write_text(json.dumps(results, indent=2))
+    print("\n| config | utility | SLA violations | peak lag | avg workers | decisions |")
+    print("|---|---|---|---|---|---|")
+    for name, m in results.items():
+        print(f"| {name} | {m['utility']:.3f} | {m['sla_violation']:.0%} | {m['peak_lag']:,} | "
+              f"{m['avg_workers']:.2f} | {m['decisions']} |")
 
 
 if __name__ == "__main__":

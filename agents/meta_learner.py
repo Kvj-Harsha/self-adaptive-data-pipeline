@@ -1,16 +1,14 @@
 """
-Meta-Learner (Person C, PLAN.md Day 9).
-
-Periodically reflects on recent ExperienceTuples in the Knowledge Base and
-proposes updated AdaptationConfig thresholds, written to the shared config
-store. Person A's Kernel hot-reloads this on every poll (Day 10-11) --
-don't require a restart.
+Meta-Learner: periodically reflects on recent decisions in the Knowledge
+Base and retunes the AdaptationConfig thresholds. The Kernel hot-reloads
+the config on every tick, so changes apply without a restart.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 from agents.contracts import AdaptationConfig
@@ -21,15 +19,33 @@ logger = logging.getLogger("meta_learner")
 
 CONFIG_PATH = Path("data/adaptation_config.json")
 
-REFLECT_PROMPT = """You are the Meta-Learner for a self-adaptive data
-pipeline. Given the recent experience tuples below (context, decision,
-outcome), identify any recurring pattern that suggests the current
-thresholds are mistimed (e.g. reacting too late or too often). Respond
-with ONLY a single JSON object, no markdown fences and no other text,
-with these exact fields (keep any you don't want to change the same as
-in current_config): {"lag_critical": <int>, "batch_time_critical_ms":
-<float>, "max_executors": <int>, "min_executors": <int>, "cooldown_s":
-<int>}. If nothing stands out, return current_config's values unchanged."""
+# The LLM may tune within these bounds and no further: the Verifier enforces
+# whatever the config says, so the config itself needs a hard backstop.
+BOUNDS = {
+    "lag_critical": (2_000, 20_000),
+    "batch_time_critical_ms": (3_000.0, 30_000.0),
+    "max_executors": (1, 3),
+    "min_executors": (1, 1),
+    "cooldown_s": (10, 120),
+}
+
+REFLECT_PROMPT = """You are the Meta-Learner of a self-adaptive streaming pipeline.
+Below are the current thresholds and the recent decisions (with the metrics
+each was made under). Look for patterns that suggest a threshold is
+mistimed, for example:
+- lag_critical: throttles that fire repeatedly and get reverted quickly
+  (too low), or lag growing far past it before anyone reacts (too high).
+- cooldown_s: scale actions flapping up and down (too short), or scaling
+  that was needed but blocked for long (too long).
+Change at most two values, by modest amounts, and only with evidence.
+Respond with ONLY one JSON object, no markdown:
+{"lag_critical": <int>, "batch_time_critical_ms": <number>, "max_executors": <int>,
+ "min_executors": <int>, "cooldown_s": <int>, "reason": "<what pattern you saw>"}"""
+
+
+def _clamp(name: str, value):
+    lo, hi = BOUNDS[name]
+    return type(lo)(min(max(value, lo), hi))
 
 
 class MetaLearner:
@@ -38,64 +54,48 @@ class MetaLearner:
         self._kb = kb
         self._config_path = config_path
 
-    def reflect(self, current_config: AdaptationConfig) -> AdaptationConfig:
-        """TODO (Person C, Day 9): this is a single-shot reflection call.
-        Run it on a timer (e.g. every 5 min) from a small loop script,
-        not on every Kernel cycle. Falls back to returning the config
-        unchanged (still re-written, so updated_at advances) if the LLM
-        response can't be parsed -- a bad response should never crash
-        the reflection loop."""
-        history = self._kb.recent(100)
+    def reflect(self, current: AdaptationConfig) -> tuple[AdaptationConfig, dict, str]:
+        """Returns (new_config, {field: [old, new]}, reason). Leaves the
+        config unchanged if the reply can't be parsed."""
+        history = self._kb.recent(40)
         payload = {
-            "current_config": current_config.to_dict(),
-            "recent_history": [h.to_dict() for h in history],
+            "current_config": {k: v for k, v in current.to_dict().items() if k != "updated_at"},
+            "recent_decisions": [
+                {
+                    "action": h.decision.action, "value": h.decision.value, "by": h.decision.proposed_by,
+                    "lag": h.context.kafka_lag, "workers": h.context.spark_executor_count,
+                    "throttle": h.context.producer_throttle, "t": round(h.ts),
+                }
+                for h in history
+            ],
         }
-        raw = self._llm.complete(REFLECT_PROMPT, json.dumps(payload))
-        data = extract_json_object(raw)
+        data = extract_json_object(self._llm.complete(REFLECT_PROMPT, json.dumps(payload)))
         if data is None:
-            logger.warning("could not parse Meta-Learner response as JSON: %r", raw)
-            new_config = current_config
-        else:
-            new_config = AdaptationConfig.from_dict(data)
-        self._write_config(new_config)
-        return new_config
+            logger.warning("could not parse Meta-Learner reply")
+            return current, {}, "unparseable reply; config unchanged"
 
-    def _write_config(self, config: AdaptationConfig) -> None:
+        updated = current.to_dict()
+        changes = {}
+        for name in BOUNDS:
+            if name in data:
+                try:
+                    new = _clamp(name, float(data[name]))
+                except (TypeError, ValueError):
+                    continue
+                if new != updated[name]:
+                    changes[name] = [updated[name], new]
+                    updated[name] = new
+        new_config = AdaptationConfig.from_dict({**updated, "updated_at": time.time()})
+        self.write_config(new_config)
+        return new_config, changes, str(data.get("reason", ""))
+
+    def write_config(self, config: AdaptationConfig) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
         self._config_path.write_text(json.dumps(config.to_dict()))
 
 
 def load_config(path: Path = CONFIG_PATH) -> AdaptationConfig:
-    """Used by the Kernel to hot-reload config on every poll."""
+    """Used by the Kernel to hot-reload config on every tick."""
     if not path.exists():
         return AdaptationConfig()
     return AdaptationConfig.from_dict(json.loads(path.read_text()))
-
-
-if __name__ == "__main__":
-    import argparse
-    import time
-
-    from agents.reasoner import OllamaClient, OpenRouterClient
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--llm-backend", choices=["openrouter", "ollama"], default="openrouter")
-    parser.add_argument("--model", default=None)
-    parser.add_argument("--interval-s", type=float, default=60.0)
-    args = parser.parse_args()
-
-    logging.basicConfig(level=logging.INFO)
-
-    if args.llm_backend == "openrouter":
-        llm = OpenRouterClient(model=args.model or "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
-    else:
-        llm = OllamaClient(model=args.model or "qwen2.5:7b")
-
-    meta = MetaLearner(llm=llm, kb=KnowledgeBase())
-    while True:
-        try:
-            config = meta.reflect(load_config())
-            logger.info("reflected -> %s", config)
-        except Exception:
-            logger.exception("meta-learner reflection failed")
-        time.sleep(args.interval_s)

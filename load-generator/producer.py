@@ -1,14 +1,18 @@
 """
-Load Generator (Person A, PLAN.md Day 3).
+Load Generator.
 
-Publishes synthetic clickstream/IoT-style events to Kafka topic `events`
-at a rate controlled by the selected pattern (see patterns.py). Also runs
-a small Flask control endpoint so the Execution Adapter can throttle the
-rate live (simulated backpressure) -- that's the `throttle_producer`
-action in contracts.py.
+Publishes synthetic clickstream/IoT-style events to Kafka topic `events`.
+A small HTTP control API lets the Control Room trigger scenarios at
+runtime and lets the Execution Adapter throttle the rate (the
+`throttle_producer` action).
 
 Usage:
-    python producer.py --pattern burst --kafka-host localhost:9092
+    python producer.py --pattern steady --kafka-host localhost:9092
+
+Control API (default port 5001):
+    POST /scenario   {"name": "burst"}     restart the clock on a scenario
+    POST /throttle   {"rate": 0.5}         multiply target rate by 0.0-1.0
+    GET  /status                            current scenario, rate, throttle
 """
 
 from __future__ import annotations
@@ -23,56 +27,95 @@ import uuid
 from flask import Flask, jsonify, request
 from kafka import KafkaProducer
 
-from patterns import PATTERNS
+from patterns import PATTERNS, SCENARIOS
 
 TOPIC = "events"
+TICK_S = 0.1
 
 app = Flask(__name__)
-_throttle_factor = 1.0  # multiplier applied to the pattern's target rate
 _lock = threading.Lock()
+_state = {
+    "scenario": "steady",
+    "scenario_started": time.time(),
+    "throttle": 1.0,
+    "target_rate": 0.0,
+    "sent_total": 0,
+}
+_patterns = SCENARIOS
 
 
 @app.route("/throttle", methods=["POST"])
 def throttle():
-    """Called by the Execution Adapter's `throttle_producer` action."""
-    global _throttle_factor
-    rate = float(request.json.get("rate", 1.0))
+    rate = float((request.get_json(silent=True) or {}).get("rate", 1.0))
     with _lock:
-        _throttle_factor = max(0.0, min(1.0, rate))
-    return jsonify({"throttle_factor": _throttle_factor})
+        _state["throttle"] = max(0.0, min(1.0, rate))
+        return jsonify(_public_state())
+
+
+@app.route("/scenario", methods=["POST"])
+def scenario():
+    name = (request.get_json(silent=True) or {}).get("name", "steady")
+    if name not in _patterns:
+        return jsonify({"error": f"unknown scenario {name!r}", "choices": list(_patterns)}), 400
+    with _lock:
+        _state["scenario"] = name
+        _state["scenario_started"] = time.time()
+        return jsonify(_public_state())
+
+
+@app.route("/status", methods=["GET"])
+def status():
+    with _lock:
+        return jsonify(_public_state())
+
+
+def _public_state() -> dict:
+    return {
+        "scenario": _state["scenario"],
+        "elapsed_s": round(time.time() - _state["scenario_started"], 1),
+        "throttle": _state["throttle"],
+        "target_rate": round(_state["target_rate"], 1),
+        "sent_total": _state["sent_total"],
+        "scenarios": list(_patterns),
+    }
 
 
 def make_event() -> dict:
     return {
         "event_id": str(uuid.uuid4()),
         "ts": time.time(),
-        "user_id": random.randint(1, 10_000),
+        "user_id": str(random.randint(1, 10_000)),
         "event_type": random.choice(["click", "view", "purchase", "sensor_reading"]),
         "value": round(random.uniform(0, 100), 2),
     }
 
 
-def run(pattern_name: str, kafka_host: str, duration_s: float) -> None:
-    pattern_fn = PATTERNS[pattern_name]
+def run(kafka_host: str, duration_s: float) -> None:
     producer = KafkaProducer(
         bootstrap_servers=kafka_host,
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+        linger_ms=20,
     )
     start = time.time()
-    sent = 0
-    while True:
-        elapsed = time.time() - start
-        if duration_s and elapsed > duration_s:
-            break
-        target_rate = pattern_fn(elapsed) * _throttle_factor
-        if target_rate <= 0:
-            time.sleep(0.5)
-            continue
-        producer.send(TOPIC, make_event())
-        sent += 1
-        if sent % 100 == 0:
-            print(f"[producer] elapsed={elapsed:.0f}s sent={sent} target_rate={target_rate:.1f}/s")
-        time.sleep(1.0 / target_rate)
+    owed = 0.0  # fractional events carried between ticks
+    last_log = start
+    while not duration_s or time.time() - start < duration_s:
+        tick_start = time.time()
+        with _lock:
+            fn = _patterns[_state["scenario"]]
+            rate = max(0.0, fn(tick_start - _state["scenario_started"])) * _state["throttle"]
+            _state["target_rate"] = rate
+        owed += rate * TICK_S
+        n = int(owed)
+        owed -= n
+        for _ in range(n):
+            producer.send(TOPIC, make_event())
+        with _lock:
+            _state["sent_total"] += n
+        if tick_start - last_log >= 10:
+            print(f"[producer] {_public_state()}", flush=True)
+            last_log = tick_start
+        time.sleep(max(0.0, TICK_S - (time.time() - tick_start)))
     producer.flush()
 
 
@@ -84,10 +127,13 @@ if __name__ == "__main__":
     parser.add_argument("--control-port", type=int, default=5001)
     args = parser.parse_args()
 
-    flask_thread = threading.Thread(
-        target=lambda: app.run(host="0.0.0.0", port=args.control_port),
-        daemon=True,
-    )
-    flask_thread.start()
+    # experiments/runner.py replays fixed patterns (burst starting at 30s),
+    # the Control Room triggers scenarios that start immediately.
+    _patterns = {**SCENARIOS, args.pattern: PATTERNS[args.pattern]}
+    _state["scenario"] = args.pattern
 
-    run(args.pattern, args.kafka_host, args.duration_s)
+    threading.Thread(
+        target=lambda: app.run(host="127.0.0.1", port=args.control_port),
+        daemon=True,
+    ).start()
+    run(args.kafka_host, args.duration_s)
