@@ -410,6 +410,8 @@ async function boot() {
   for (const e of s.events) renderEvent(e);
   redrawCharts();
 
+  // ?static=1 renders one snapshot without the live stream (for screenshots/printing)
+  if (new URLSearchParams(location.search).has("static")) return;
   const es = new EventSource("/api/stream");
   es.addEventListener("metrics", (ev) => {
     const m = JSON.parse(ev.data);
