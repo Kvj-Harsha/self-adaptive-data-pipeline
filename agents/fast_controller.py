@@ -17,6 +17,15 @@ RESTORE_LAG_FRACTION = 0.3  # lift the throttle once lag < 30% of lag_critical
 
 def decide(snapshot: MetricSnapshot, config: AdaptationConfig) -> Optional[ActionObject]:
     """Return an ActionObject if a rule fires, else None."""
+    if snapshot.spark_executor_count < config.min_executors:
+        return ActionObject(
+            action="scale_spark_executors",
+            value=config.min_executors,
+            reason=f"only {snapshot.spark_executor_count} Spark worker(s) alive, below the minimum of "
+                   f"{config.min_executors}; restoring capacity",
+            proposed_by="fast_controller",
+        )
+
     if snapshot.kafka_lag > config.lag_critical and snapshot.producer_throttle > THROTTLE_FACTOR:
         return ActionObject(
             action="throttle_producer",

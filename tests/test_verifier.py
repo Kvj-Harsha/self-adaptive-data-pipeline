@@ -44,6 +44,11 @@ def test_refuses_to_remove_capacity_during_overload(snap):
     assert not result.accepted and "remove capacity" in result.reason
 
 
+def test_refuses_scale_down_while_backlog_still_draining(snap):
+    result = Verifier().verify(scale(2), CFG, snap(kafka_lag=1200, spark_executor_count=3), now=1000)
+    assert not result.accepted and "remove capacity" in result.reason
+
+
 def test_allows_scale_down_when_calm(snap):
     assert Verifier().verify(scale(1), CFG, snap(kafka_lag=300, spark_executor_count=2), now=1000).accepted
 

@@ -4,6 +4,11 @@ from agents.fast_controller import decide
 CFG = AdaptationConfig(lag_critical=5000, batch_time_critical_ms=9000, max_executors=3)
 
 
+def test_restores_minimum_workers_after_crash(snap):
+    action = decide(snap(spark_executor_count=0, kafka_lag=100), CFG)
+    assert action.action == "scale_spark_executors" and action.value == 1
+
+
 def test_quiet_when_healthy(snap):
     assert decide(snap(), CFG) is None
 

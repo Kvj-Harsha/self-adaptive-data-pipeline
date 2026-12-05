@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,10 +32,12 @@ from agents.fast_controller import decide as fast_controller_decide
 from agents.knowledge_base import KnowledgeBase
 from agents.meta_learner import MetaLearner, load_config
 from agents.metric_collector import MetricCollector
-from agents.reasoner import BudgetExceeded, Reasoner
+from agents.reasoner import BudgetExceeded, OllamaClient, Reasoner
 from agents.verifier import Verifier
 
 logger = logging.getLogger("kernel")
+
+CAPACITY_KEY = "bda:reasoner:capacity_per_worker"  # survives kernel restarts
 
 
 @dataclass
@@ -77,6 +81,13 @@ class Kernel:
         self._last_meta_call = time.time()
         self._last_mode: Optional[str] = None
         self._last_rejection: dict = {}
+        # LLM calls take seconds; run them off the tick thread so the Fast
+        # Controller keeps reacting every poll_interval_s. One call at a time.
+        self._llm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llm")
+        self._pending: Optional[tuple[str, Future]] = None
+        saved_capacity = self._r.get(CAPACITY_KEY)
+        if saved_capacity and reasoner is not None and hasattr(reasoner, "_capacity"):
+            reasoner._capacity = float(saved_capacity)
 
     def mode(self) -> str:
         mode = self._r.get(events.MODE_KEY)
@@ -92,13 +103,21 @@ class Kernel:
         self._r.set(events.HEARTBEAT_KEY, json.dumps({
             "ts": time.time(), "mode": mode, "meta": meta_on, "config": self._config.to_dict(),
             "llm_model": getattr(getattr(self._reasoner, "_llm", None), "model", None),
+            "llm_local": isinstance(getattr(self._reasoner, "_llm", None), OllamaClient),
         }), ex=30)
         if mode != self._last_mode:
             logger.info("mode -> %s", mode)
             self._last_mode = mode
 
         snapshot = self._metrics.poll()
-        if snapshot is None or mode == "off":
+        if snapshot is None:
+            return
+        if hasattr(self._reasoner, "observe"):
+            self._reasoner.observe(snapshot, self._config)
+            if self._reasoner.capacity_per_worker:
+                self._r.set(CAPACITY_KEY, self._reasoner.capacity_per_worker)
+        self._collect_llm_result(snapshot, mode)
+        if mode == "off":
             return
 
         action = fast_controller_decide(snapshot, self._config)
@@ -106,45 +125,48 @@ class Kernel:
             self._dispatch(snapshot, action, "fast_controller")
             return
 
+        if mode != "full" or self._pending is not None:
+            return
         now = time.time()
-        if mode == "full" and self._reasoner and now - self._last_reasoner_call >= self._cfg.reasoner_interval_s:
+        if self._reasoner and now - self._last_reasoner_call >= self._cfg.reasoner_interval_s:
             self._last_reasoner_call = now
-            self._consult_reasoner(snapshot)
-
-        if mode == "full" and meta_on and self._meta and now - self._last_meta_call >= self._cfg.meta_interval_s:
+            self._pending = ("reasoner", self._llm_pool.submit(self._reasoner.decide, snapshot, self._config))
+        elif meta_on and self._meta and now - self._last_meta_call >= self._cfg.meta_interval_s:
             self._last_meta_call = now
-            self._reflect()
+            self._pending = ("meta_learner", self._llm_pool.submit(self._meta.reflect, self._config))
 
-    def _consult_reasoner(self, snapshot: MetricSnapshot) -> None:
+    def _collect_llm_result(self, snapshot: MetricSnapshot, mode: str) -> None:
+        """Handle a finished background LLM call. Its proposal is verified
+        against the latest snapshot, not the one it was asked about."""
+        if self._pending is None or not self._pending[1].done():
+            return
+        layer, future = self._pending
+        self._pending = None
+        llm = self._llm_stats(layer)
         try:
-            action = self._reasoner.decide(snapshot, self._config)
+            result = future.result()
         except BudgetExceeded as exc:
-            events.publish(self._r, "reasoner", "error", detail=str(exc))
+            events.publish(self._r, layer, "error", detail=str(exc))
             return
         except Exception as exc:
-            logger.exception("reasoner call failed")
-            events.publish(self._r, "reasoner", "error", detail=f"LLM call failed: {exc}", llm=self._llm_stats())
+            logger.error("%s call failed: %s", layer, exc)
+            events.publish(self._r, layer, "error", detail=f"LLM call failed: {exc}", llm=llm)
             return
-        if action is None:
-            events.publish(self._r, "reasoner", "error", detail="unparseable LLM reply", llm=self._llm_stats())
+        if mode != "full":
+            logger.info("discarding %s result: mode changed to %s", layer, mode)
             return
-        if is_noop(action, snapshot):
-            events.publish(self._r, "reasoner", "hold", action=action.action, value=action.value,
-                           reason=action.reason, llm=self._llm_stats(), metrics=_brief(snapshot))
+        if layer == "meta_learner":
+            new_config, changes, reason = result
+            self._config = new_config
+            events.publish(self._r, layer, "config" if changes else "hold", changes=changes, reason=reason, llm=llm)
             return
-        self._dispatch(snapshot, action, "reasoner", llm=self._llm_stats())
-
-    def _reflect(self) -> None:
-        try:
-            new_config, changes, reason = self._meta.reflect(self._config)
-        except Exception as exc:
-            logger.exception("meta-learner reflection failed")
-            events.publish(self._r, "meta_learner", "error", detail=str(exc))
-            return
-        self._config = new_config
-        llm = self._meta._llm.last_call.to_dict() if self._meta._llm.last_call else None
-        events.publish(self._r, "meta_learner", "config" if changes else "hold",
-                       changes=changes, reason=reason, llm=llm)
+        if result is None:
+            events.publish(self._r, layer, "error", detail="unparseable LLM reply", llm=llm)
+        elif is_noop(result, snapshot):
+            events.publish(self._r, layer, "hold", action=result.action, value=result.value,
+                           reason=result.reason, llm=llm, metrics=_brief(snapshot))
+        else:
+            self._dispatch(snapshot, result, layer, llm=llm)
 
     def _dispatch(self, snapshot: MetricSnapshot, action: ActionObject, layer: str, llm: Optional[dict] = None) -> None:
         result = self._verifier.verify(action, self._config, snapshot)
@@ -169,8 +191,9 @@ class Kernel:
 
         self._execution.execute(action, on_done)
 
-    def _llm_stats(self) -> Optional[dict]:
-        call = self._reasoner.last_call if self._reasoner else None
+    def _llm_stats(self, layer: str = "reasoner") -> Optional[dict]:
+        agent = self._meta if layer == "meta_learner" else self._reasoner
+        call = getattr(getattr(agent, "_llm", None), "last_call", None)
         return call.to_dict() if call else None
 
     def run_forever(self) -> None:
@@ -193,9 +216,7 @@ def _brief(s: MetricSnapshot) -> dict:
 def build_llm(backend: str, model: Optional[str], budget):
     from agents.reasoner import OllamaClient, OpenRouterClient
 
-    if backend == "ollama":
-        return OllamaClient(model=model or "qwen2.5:7b")
-    client = OpenRouterClient(budget=budget)
+    client = OllamaClient(budget=budget) if backend == "ollama" else OpenRouterClient(budget=budget)
     if model:
         client.model = model
     return client
@@ -210,7 +231,11 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=events.MODES, default=None,
                         help="set the agent mode at startup (otherwise keep whatever Redis has, default full)")
     parser.add_argument("--meta", action="store_true", help="enable the Meta-Learner at startup")
-    parser.add_argument("--llm-backend", choices=["openrouter", "ollama"], default="openrouter")
+    from agents.dotenv import load_dotenv
+
+    load_dotenv()
+    parser.add_argument("--llm-backend", choices=["openrouter", "ollama"],
+                        default=os.environ.get("LLM_BACKEND", "openrouter"))
     parser.add_argument("--model", default=None)
     parser.add_argument("--reasoner-interval-s", type=float, default=12.0)
     parser.add_argument("--meta-interval-s", type=float, default=90.0)

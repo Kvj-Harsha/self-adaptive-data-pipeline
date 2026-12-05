@@ -14,6 +14,10 @@ from typing import Optional
 
 from agents.contracts import ActionObject, AdaptationConfig, MetricSnapshot
 
+# Removing a worker is only safe once the backlog is nearly gone; normal
+# steady-state lag (one trigger interval of arrivals) stays well under this.
+SCALE_IN_MAX_LAG_FRACTION = 0.1
+
 
 @dataclass
 class VerificationResult:
@@ -44,10 +48,11 @@ class Verifier:
             if (
                 snapshot is not None
                 and action.value < snapshot.spark_executor_count
-                and snapshot.kafka_lag > config.lag_critical
+                and snapshot.kafka_lag > SCALE_IN_MAX_LAG_FRACTION * config.lag_critical
             ):
                 return VerificationResult(
-                    False, f"refusing to remove capacity while kafka_lag={snapshot.kafka_lag} > lag_critical={config.lag_critical}"
+                    False, f"refusing to remove capacity while kafka_lag={snapshot.kafka_lag} is above "
+                           f"{SCALE_IN_MAX_LAG_FRACTION:.0%} of lag_critical={config.lag_critical}"
                 )
             if now - self._last_scale_action_ts < config.cooldown_s:
                 wait = config.cooldown_s - (now - self._last_scale_action_ts)

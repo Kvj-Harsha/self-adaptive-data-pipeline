@@ -164,7 +164,7 @@
     <div class="kpi"><div class="label">Ingest</div><div class="value" id="v-in">–</div><div class="sub" id="s-in">events/s</div></div>
     <div class="kpi"><div class="label">Processing</div><div class="value" id="v-proc">–</div><div class="sub" id="s-proc">events/s · batch –</div></div>
     <div class="kpi"><div class="label">Spark workers</div><div class="value" id="v-workers">–</div><div class="sub" id="s-workers">–</div></div>
-    <div class="kpi"><div class="label">LLM spend</div><div class="value" id="v-llm">–</div><div class="sub" id="s-llm">–</div></div>
+    <div class="kpi"><div class="label">LLM cost</div><div class="value" id="v-llm">–</div><div class="sub" id="s-llm">–</div></div>
   </section>
 
   <section class="grid">
@@ -319,8 +319,13 @@ function renderStatus(s) {
   const w = s.workers;
   $("v-workers").textContent = `${w.alive} / ${MAX_WORKERS}`;
   $("s-workers").textContent = w.joining ? `${w.joining} joining…` : `${w.app_cores} cores in use`;
-  $("v-llm").textContent = "$" + s.llm.spent_usd.toFixed(4);
-  $("s-llm").textContent = `${s.llm.calls} calls · budget $${s.llm.budget_usd}`;
+  if (s.agents?.llm_local) {
+    $("v-llm").textContent = "$0";
+    $("s-llm").textContent = `${s.llm.calls} calls · self-hosted model`;
+  } else {
+    $("v-llm").textContent = "$" + s.llm.spent_usd.toFixed(4);
+    $("s-llm").textContent = `${s.llm.calls} calls · budget $${s.llm.budget_usd}`;
+  }
 
   const cluster = $("cluster"); cluster.replaceChildren();
   let joiningLeft = w.joining;

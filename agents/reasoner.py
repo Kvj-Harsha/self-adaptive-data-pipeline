@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -25,30 +26,42 @@ logger = logging.getLogger("reasoner")
 DEFAULT_MODEL = "anthropic/claude-haiku-5.5"
 
 SYSTEM_PROMPT = """You are the Reasoner in a self-adaptive streaming data pipeline
-(Kafka -> Spark Structured Streaming -> Redis + HDFS).
+(Kafka -> Spark Structured Streaming -> Redis + HDFS). You choose how many
+Spark workers run and whether the producer is slowed down.
 
 Goals, in priority order:
 1. Keep kafka_lag below lag_critical (the SLA).
-2. Don't shed load: producer_throttle < 1.0 means incoming data is being
-   delayed upstream. A throttle is a stopgap, not a fix.
-3. Minimise cost: every Spark executor costs money while it runs.
+2. Don't shed load: a throttled producer delays real data; it is a stopgap.
+3. Minimise cost: every worker costs money while it runs.
 
-How to decide:
-- Compare spark_processed_rate (capacity actually achieved) with
-  producer_rate (what's arriving). If capacity is short of demand, or lag
-  is high, or the producer is throttled because capacity was short, scale
-  UP to the number of executors that covers demand (max_executors at most).
-- If the producer is throttled but executors now cover demand, restore it:
-  throttle_producer with value 1.0.
-- If lag is low, the producer is at full rate, and fewer executors would
-  still cover demand comfortably, scale DOWN by one (min_executors at least).
-- Otherwise hold: repeat the current state (e.g. scale_spark_executors to
-  the current spark_executor_count).
+You receive raw metrics plus `facts` computed from them. Trust the facts
+over your own arithmetic:
+- lag_status: "ok" (under 30% of lag_critical), "elevated", or "critical".
+- true_demand_events_per_s: what producers want to send, before any throttle.
+- capacity_per_worker_estimate: events/s one worker handled when saturated
+  (null until the pipeline has been under load once).
+- workers_needed_estimate: workers that cover true demand with 20% headroom
+  (null if capacity is unknown).
 
-Respond with ONLY one JSON object, no markdown and no other text:
-{"action": "scale_spark_executors" | "throttle_producer",
- "value": <number: target executor count, or throttle factor 0-1>,
- "reason": "<one or two sentences citing the numbers that drove the decision>"}"""
+Guidelines (use judgment, and look at recent_decisions to avoid repeating
+or reversing an action you just took):
+- current_workers below min_executors (e.g. 0 after a crash): nothing is
+  being processed, so scale UP to workers_needed_estimate (or min_executors).
+- lag_status "critical": scale UP, to workers_needed_estimate + 1 to drain
+  the backlog (or current + 1 if unknown), never above max_executors.
+- Producer throttled, and current workers >= workers_needed_estimate, and
+  lag not critical: restore it with throttle_producer value 1.0.
+- lag_percent_of_critical below 10, producer not throttled, and
+  workers_needed_estimate below the current worker count: scale DOWN by
+  exactly one (capacity doesn't add up linearly, so step down gradually).
+- Anything else, including unknown capacity with lag not critical: hold.
+
+Respond with ONLY one JSON object, no markdown:
+{"action": "scale_spark_executors" | "throttle_producer" | "hold",
+ "value": <target worker count, or throttle factor 0-1, or null for hold>,
+ "reason": "<one or two sentences citing the facts that drove the decision>"}"""
+
+SATURATED_LAG_FRACTION = 0.3  # lag above this share of lag_critical means workers are busy
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -131,28 +144,35 @@ class LLMClient(Protocol):
 
 @dataclass
 class OllamaClient:
-    """Local backend: free and private, slower and less reliable at JSON."""
+    """Self-hosted backend (e.g. Ollama on a GPU box reached through an SSH
+    tunnel): no API key, no per-call cost."""
 
-    model: str = "qwen2.5:7b"
-    host: str = "http://localhost:11434"
+    model: str = field(default_factory=lambda: os.environ.get("LLM_MODEL", "llama3.1:latest"))
+    host: str = field(default_factory=lambda: os.environ.get("OLLAMA_HOST", "http://localhost:11434"))
+    budget: Optional[Budget] = None
     last_call: Optional[LLMCall] = None
 
     def complete(self, system: str, user: str) -> str:
         import requests
 
         started = time.time()
-        resp = requests.post(
-            f"{self.host}/api/chat",
-            json={
-                "model": self.model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "format": "json",
-                "stream": False,
-                "options": {"temperature": 0},
-            },
-            timeout=120,
-        )
-        resp.raise_for_status()
+        try:
+            resp = requests.post(
+                f"{self.host}/api/chat",
+                json={
+                    "model": self.model,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    "format": "json",
+                    "stream": False,
+                    "keep_alive": "30m",  # stay loaded between decisions; a cold load takes seconds
+                    "options": {"temperature": 0},
+                },
+                timeout=120,
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            self.last_call = LLMCall(model=self.model, latency_ms=(time.time() - started) * 1000, error=repr(exc))
+            raise RuntimeError(f"Ollama at {self.host} failed: {exc}") from exc
         data = resp.json()
         self.last_call = LLMCall(
             model=self.model,
@@ -160,6 +180,8 @@ class OllamaClient:
             prompt_tokens=data.get("prompt_eval_count", 0),
             completion_tokens=data.get("eval_count", 0),
         )
+        if self.budget is not None:
+            self.budget.record(self.last_call)
         return data["message"]["content"]
 
 
@@ -233,18 +255,65 @@ class OpenRouterClient:
 
 
 class Reasoner:
-    def __init__(self, llm: LLMClient, kb: KnowledgeBase):
+    def __init__(self, llm: LLMClient, kb: KnowledgeBase, capacity_per_worker: Optional[float] = None):
         self._llm = llm
         self._kb = kb
+        self._capacity = capacity_per_worker
 
     @property
     def last_call(self) -> Optional[LLMCall]:
         return self._llm.last_call
 
+    @property
+    def capacity_per_worker(self) -> Optional[float]:
+        return self._capacity
+
+    def observe(self, snapshot: MetricSnapshot, config: AdaptationConfig) -> None:
+        """Called on every Kernel tick. A worker's capacity can only be seen
+        while it's saturated (a calm pipeline processes just what arrives), so
+        learn it from snapshots taken under backlog.
+
+        Batches right after a worker (re)starts are slow while it warms up,
+        and the backlog makes them look saturated: such samples would make
+        capacity look tiny and trigger pointless scale-ups. So implausibly
+        low samples are skipped and the estimate is a slowly decaying max."""
+        if (
+            snapshot.kafka_lag <= SATURATED_LAG_FRACTION * config.lag_critical
+            or snapshot.spark_executor_count <= 0
+            or snapshot.spark_processed_rate <= 0
+        ):
+            return
+        estimate = snapshot.spark_processed_rate / snapshot.spark_executor_count
+        if self._capacity is None:
+            if snapshot.spark_processed_rate >= 0.5 * snapshot.producer_rate:
+                self._capacity = estimate
+        elif estimate >= 0.5 * self._capacity:
+            self._capacity = max(estimate, 0.99 * self._capacity)
+
+    def facts(self, snapshot: MetricSnapshot, config: AdaptationConfig) -> dict:
+        lag_pct = 100 * snapshot.kafka_lag / max(config.lag_critical, 1)
+        status = "critical" if lag_pct >= 100 else "elevated" if lag_pct >= 100 * SATURATED_LAG_FRACTION else "ok"
+        throttle = snapshot.producer_throttle
+        demand = snapshot.producer_rate / throttle if throttle > 0 else snapshot.producer_rate
+        needed = None
+        if self._capacity:
+            needed = math.ceil(demand * 1.2 / self._capacity)
+            needed = min(max(needed, config.min_executors), config.max_executors)
+        return {
+            "lag_percent_of_critical": round(lag_pct),
+            "lag_status": status,
+            "producer_throttled": throttle < 1.0,
+            "true_demand_events_per_s": round(demand),
+            "capacity_per_worker_estimate": round(self._capacity) if self._capacity else None,
+            "workers_needed_estimate": needed,
+            "current_workers": snapshot.spark_executor_count,
+        }
+
     def decide(self, snapshot: MetricSnapshot, config: AdaptationConfig) -> Optional[ActionObject]:
         """Single-shot prompt. Returns None if the reply can't be parsed into
         a valid action -- a bad LLM reply must never crash the Kernel."""
         context = {
+            "facts": self.facts(snapshot, config),
             "current_metrics": {k: (round(v, 1) if isinstance(v, float) else v)
                                 for k, v in snapshot.to_dict().items() if k != "ts"},
             "invariants": {k: v for k, v in config.to_dict().items() if k != "updated_at"},
@@ -258,9 +327,18 @@ class Reasoner:
         if data is None:
             logger.warning("could not parse LLM response as JSON: %r", raw)
             return None
+        if data.get("action") == "hold" or data.get("value") is None:
+            # A hold is expressed as "keep the current worker count", which the
+            # Kernel recognises as a no-op.
+            data = {**data, "action": "scale_spark_executors", "value": snapshot.spark_executor_count}
         data["proposed_by"] = "reasoner"
         try:
-            return ActionObject.from_dict(data)
+            action = ActionObject.from_dict(data)
         except (KeyError, TypeError, ValueError):
             logger.warning("LLM response missing required ActionObject fields: %r", data)
             return None
+        floor = snapshot.spark_executor_count - 1
+        if action.action == "scale_spark_executors" and 0 < floor and action.value < floor:
+            action.value = float(floor)
+            action.reason += " (scale-in limited to one worker per step)"
+        return action

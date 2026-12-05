@@ -48,6 +48,18 @@ SERVICES = {
 }
 SERVICE_CWD = {"producer": ROOT / "load-generator"}
 
+# Self-hosted LLM on another machine (e.g. Ollama on a DGX): forward its port
+# over SSH. Key-based auth only (BatchMode): a password prompt can't work here.
+OLLAMA_SSH_HOST = os.environ.get("OLLAMA_SSH_HOST")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+if OLLAMA_SSH_HOST:
+    local_port = OLLAMA_HOST.rstrip("/").rsplit(":", 1)[-1]
+    SERVICES = {
+        "llm-tunnel": ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                       "-o", "ServerAliveInterval=30", "-L", f"{local_port}:localhost:11434", OLLAMA_SSH_HOST],
+        **SERVICES,
+    }
+
 
 def sh(*cmd: str, check: bool = True, quiet: bool = False, timeout: float = 600) -> subprocess.CompletedProcess:
     env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
@@ -182,8 +194,18 @@ def cmd_up(args) -> None:
     step("Starting infrastructure (Kafka, ZooKeeper, Spark, Redis, HDFS)")
     sh("docker", "compose", "up", "-d", "--build", "--scale", "spark-worker=1", timeout=1200)
     wait_for("Kafka topic setup", lambda: _container_state("kafka-init") == ("exited", 0))
-    wait_for("HDFS", lambda: "OFF" in sh("docker", "exec", "namenode", "hdfs", "dfsadmin", "-safemode",
-                                         "get", check=False, quiet=True).stdout)
+    hdfs_ready = lambda: "OFF" in sh("docker", "exec", "namenode", "hdfs", "dfsadmin", "-safemode",
+                                     "get", check=False, quiet=True).stdout
+    try:
+        wait_for("HDFS", hdfs_ready, timeout_s=60)
+    except SystemExit:
+        if args.keep_data:
+            raise
+        # After an unclean Docker shutdown the namenode can wait forever for
+        # blocks of old output; that output is about to be wiped anyway.
+        print("HDFS still in safe mode (blocks from a previous run missing); forcing it off")
+        sh("docker", "exec", "namenode", "hdfs", "dfsadmin", "-safemode", "leave", quiet=True)
+        wait_for("HDFS", hdfs_ready, timeout_s=30)
     wait_for("Spark master", lambda: _http_ok("http://localhost:8080/json/"))
 
     if not args.keep_data:
@@ -195,11 +217,18 @@ def cmd_up(args) -> None:
 
     if args.infra_only:
         stop_services()
-        print("\nInfrastructure and Spark job ready (no local services started).")
+
+    if OLLAMA_SSH_HOST:
+        step(f"Opening SSH tunnel to the LLM on {OLLAMA_SSH_HOST}")
+        start_services(["llm-tunnel"])
+        wait_for(f"Ollama via {OLLAMA_HOST}", lambda: _http_ok(OLLAMA_HOST + "/api/version"), timeout_s=30, interval_s=1)
+
+    if args.infra_only:
+        print("\nInfrastructure, Spark job and LLM tunnel ready (no agents or UI started).")
         return
 
     step("Starting producer, metrics exporter, agents and Control Room")
-    start_services(SERVICES)
+    start_services([s for s in SERVICES if s != "llm-tunnel"])
     wait_for("the Control Room", lambda: _http_ok(CONTROL_ROOM_URL + "/api/health"), timeout_s=60, interval_s=1)
 
     print(f"\nReady. Control Room: {CONTROL_ROOM_URL}   Spark UI: http://localhost:8080")

@@ -19,8 +19,9 @@ ProposedBy = Literal["fast_controller", "reasoner", "operator"]
 
 # Kafka lag above this is an SLA violation (scored by experiments/utility.py,
 # drawn as the red line in the Control Room). A healthy pipeline still shows
-# up to ~trigger_interval x ingest_rate of lag (about 2.4k at burst rate).
-SLA_LAG_THRESHOLD = 5_000
+# about (trigger interval + batch time) x ingest rate of lag: up to ~5.2k
+# with 3 workers at burst rate, so the line sits above that.
+SLA_LAG_THRESHOLD = 7_000
 
 
 def _from_dict(cls, d: dict):
@@ -107,7 +108,7 @@ class AdaptationConfig:
     """Thresholds used by the Fast Controller and Verifier, tuned at runtime
     by the Meta-Learner and hot-reloaded by the Kernel on every tick."""
 
-    lag_critical: int = 5_000
+    lag_critical: int = 7_000
     batch_time_critical_ms: float = 9_000.0
     max_executors: int = 3
     min_executors: int = 1
